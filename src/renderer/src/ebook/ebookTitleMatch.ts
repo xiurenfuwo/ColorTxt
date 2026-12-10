@@ -5,6 +5,7 @@
 
 import { chapterTitleForDisplay } from "../chapter";
 import { stripMdLinksFromLine } from "../markdown/markdownLinkShared";
+import { RE_RUBY_MARK } from "../markdown/markdownRuby";
 
 const RE_SPAN_ID = /<span\s+id="[^"]*"\s*><\/span>/gi;
 const RE_ATX_PREFIX = /^\s{0,3}#{1,6}\s+/;
@@ -25,6 +26,7 @@ export function stripAllMdInternalLinksFromLine(line: string): string {
 export function plainTextForEbookTitleMatch(rawLine: string): string {
   let s = firstPhysicalLine(rawLine);
   s = s.replace(RE_SPAN_ID, "");
+  s = s.replace(RE_RUBY_MARK, "");
   s = s.replace(RE_ATX_PREFIX, "");
   s = stripAllMdInternalLinksFromLine(s);
   return chapterTitleForDisplay(s);
@@ -35,5 +37,6 @@ export function plainTextForEbookTitleMatch(rawLine: string): string {
  * 目录匹配请用 {@link plainTextForEbookTitleMatch}。
  */
 export function visibleReaderLineFromPhysicalRaw(rawLine: string): string {
+  // 注音标记保留：只读态由 readerRubyViewZones 扫描模型文本替换为 ViewZone
   return firstPhysicalLine(rawLine).replace(RE_SPAN_ID, "");
 }

@@ -42,6 +42,36 @@ export function formatSpanAnchor(fragment: string): string {
   return `<span id="${escapeHtmlAttr(id)}"></span>`;
 }
 
+/**
+ * epub `<ruby>` 注音标记：`<span rt="…">base</span>`，base 与注音都在标记内（自定界），
+ * 转换时写在原位置；阅读器只读态据此把含注音的行替换为 ViewZone `<ruby>` 渲染。
+ * 属性/内容均经 HTML 转义（不含裸引号与裸 `<`），与 `<span id>` 锚点剥离正则互不干扰。
+ */
+export function formatRubyAnnotationMark(
+  base: string,
+  annotation: string,
+): string {
+  const rt = annotation.replace(/\s+/g, " ").trim();
+  const baseText = base.replace(/\s+/g, " ").trim();
+  if (!rt || !baseText) return "";
+  return `<span rt="${escapeHtmlAttr(rt)}">${escapeHtmlAttr(baseText)}</span>`;
+}
+
+/**
+ * epub 段落样式标记（行首）：`<span ct="c s"></span>`，c=居中、s=小一号。
+ * 阅读器只读态据此把样式行替换为 ViewZone 渲染（text-align / font-size）。
+ */
+export function formatLineStyleMark(style: {
+  center?: boolean;
+  small?: boolean;
+}): string {
+  const flags: string[] = [];
+  if (style.center) flags.push("c");
+  if (style.small) flags.push("s");
+  if (flags.length === 0) return "";
+  return `<span ct="${flags.join(" ")}"></span>`;
+}
+
 function escapeHtmlAttr(s: string): string {
   return s
     .replace(/&/g, "&amp;")

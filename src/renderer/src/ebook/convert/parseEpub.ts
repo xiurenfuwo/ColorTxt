@@ -5,6 +5,8 @@ import {
   formatMdBlockImage,
   formatMdExternalLink,
   formatMdInternalLink,
+  formatRubyAnnotationMark,
+  formatLineStyleMark,
   isMdExternalLinkHref,
   mdInternalLinkForLogicalTarget,
   spanAnchorForLogicalTarget,
@@ -225,6 +227,14 @@ type EpubImageContext = {
   /** 本书首个脚注图标相对路径；纯文字 noteref 复用同一图标 */
   footnoteIconRel?: string;
   fragments: EbookMarkdownFragmentRegistry;
+  /** 当前 spine 文档的 CSS 规则（段落居中/小字判定用），每文档重载 */
+  docCssRules: CssStyleRuleLite[];
+};
+
+/** 轻量 CSS 规则：选择器组 + 声明串 */
+export type CssStyleRuleLite = {
+  selectors: string[];
+  decls: string;
 };
 
 /** spine 序第 n 个 HTML 文档 → 短键（与 MOBI `mobi-NNNN` 对齐） */
@@ -538,6 +548,168 @@ function parseEpubHtmlDocument(html: string): Document {
   return xhtmlDoc;
 }
 
+/* —— 段落样式（居中/小字）判定：inline style + epub CSS 规则（轻量选择器匹配） —— */
+
+/** 相对 href → ZIP 内路径（按当前 HTML 目录解析 ../） */
+function cssZipPath(htmlDirInZip: string, href: string): string {
+  const clean = href.split("#")[0]!.trim().replace(/\\/g, "/");
+  const parts = htmlDirInZip ? htmlDirInZip.split("/").filter(Boolean) : [];
+  for (const seg of clean.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
+  }
+  return parts.join("/");
+}
+
+/** 解析 CSS 文本为轻量规则（剥注释与 at-rule 块；够用即可，不求完整 CSS 语法） */
+function parseCssRuleTexts(css: string): CssStyleRuleLite[] {
+  let s = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  // 剥 at-rule 块（@media/@font-face/@supports/...，含一层嵌套大括号）
+  s = s.replace(/@[\w-]+[^{}]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, "");
+  const out: CssStyleRuleLite[] = [];
+  const re = /([^{}]+)\{([^{}]*)\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s)) != null) {
+    const selectors = m[1]!
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const decls = m[2]!.trim();
+    if (selectors.length > 0 && decls) out.push({ selectors, decls });
+  }
+  return out;
+}
+
+async function collectDocCssRules(
+  doc: Document,
+  zip: JSZip,
+  htmlDirInZip: string,
+): Promise<CssStyleRuleLite[]> {
+  const texts: string[] = [];
+  for (const styleEl of doc.querySelectorAll("style")) {
+    texts.push(styleEl.textContent ?? "");
+  }
+  const links = [
+    ...doc.querySelectorAll(
+      'link[rel~="stylesheet" i], link[type="text/css" i]',
+    ),
+  ];
+  for (const link of links) {
+    const href = link.getAttribute("href")?.trim();
+    if (!href || /^(https?:|data:)/i.test(href)) continue;
+    const path = cssZipPath(htmlDirInZip, href);
+    const file =
+      zip.file(path) ??
+      zip.file(decodeURIComponent(path)) ??
+      zip.file(path.toLowerCase());
+    if (file) texts.push(await file.async("string"));
+  }
+  const rules: CssStyleRuleLite[] = [];
+  for (const t of texts) rules.push(...parseCssRuleTexts(t));
+  return rules;
+}
+
+function applyDeclFlags(
+  decls: string,
+  flags: { center: boolean; small: boolean },
+): void {
+  if (/text-align\s*:\s*center/i.test(decls)) flags.center = true;
+  const fs = /font-size\s*:\s*([^;]+)/i.exec(decls);
+  if (!fs) return;
+  const v = fs[1]!.trim().toLowerCase();
+  if (/^(smaller|xx-small|x-small|small)$/.test(v)) {
+    flags.small = true;
+    return;
+  }
+  const n = /^([\d.]+)(em|rem|%)$/.exec(v);
+  if (n && parseFloat(n[1]!) < 0.95) flags.small = true;
+}
+
+/** 简单复合选择器是否命中元素（tag + .class + #id；忽略伪类/属性选择器） */
+function cssCompoundMatches(compound: string, el: Element): boolean {
+  const tagMatch = /^([a-zA-Z][\w-]*)/.exec(compound.trim());
+  if (tagMatch && tagMatch[1]!.toLowerCase() !== el.tagName.toLowerCase()) {
+    return false;
+  }
+  const classRe = /\.([\w-]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = classRe.exec(compound)) != null) {
+    if (!el.classList.contains(m[1]!)) return false;
+  }
+  const idRe = /#([\w-]+)/g;
+  while ((m = idRe.exec(compound)) != null) {
+    if (el.getAttribute("id")?.trim() !== m[1]) return false;
+  }
+  return true;
+}
+
+function cssRuleAppliesTo(rule: CssStyleRuleLite, el: Element): boolean {
+  return rule.selectors.some((sel) => cssSelectorMatches(sel, el));
+}
+
+/**
+ * 单条选择器匹配：末段（最右侧复合选择器）必须命中元素本身，
+ * 其余段沿祖先链自右向左有序匹配（space/`>` 均按祖先处理；含 `+`/`~` 的选择器跳过）。
+ */
+function cssSelectorMatches(selector: string, el: Element): boolean {
+  if (/[+~]/.test(selector)) return false;
+  const compounds = selector.split(/[\s>]+/).filter(Boolean);
+  if (compounds.length === 0) return false;
+  if (!cssCompoundMatches(compounds[compounds.length - 1]!, el)) return false;
+  let cur: Element | null = el.parentElement;
+  let i = compounds.length - 2;
+  while (i >= 0 && cur) {
+    if (cssCompoundMatches(compounds[i]!, cur)) i -= 1;
+    cur = cur.parentElement;
+  }
+  return i < 0;
+}
+
+/** 段落样式：center 沿祖先继承（text-align 可继承）；small 只看自身 */
+function computeParagraphLineStyle(
+  p: Element,
+  ctx: EpubImageContext,
+): { center: boolean; small: boolean } {
+  const flags = { center: false, small: false };
+  // 含插图/图像的段落不打标（zone 里渲染不出图像占位）
+  if (p.querySelector("img, image")) return flags;
+  applyDeclFlags(p.getAttribute("style") ?? "", flags);
+  for (const rule of ctx.docCssRules) {
+    if (cssRuleAppliesTo(rule, p)) applyDeclFlags(rule.decls, flags);
+  }
+  if (!flags.center) {
+    let cur: Element | null = p.parentElement;
+    let depth = 0;
+    while (cur && depth < 8) {
+      if (
+        cur.tagName.toLowerCase() === "center" ||
+        /text-align\s*:\s*center/i.test(cur.getAttribute("style") ?? "")
+      ) {
+        flags.center = true;
+        break;
+      }
+      let hit = false;
+      for (const rule of ctx.docCssRules) {
+        if (
+          cssRuleAppliesTo(rule, cur) &&
+          /text-align\s*:\s*center/i.test(rule.decls)
+        ) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
+        flags.center = true;
+        break;
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+  }
+  return flags;
+}
+
 /** 正文中「第〇折/回/章…」类短标题（用于从 h1–h6 里挑出章节行，而非全书名） */
 function looksChapterish(s: string): boolean {
   const t = normalizeSpace(s);
@@ -640,6 +812,16 @@ async function emitFlowChildNodes(
   }
 }
 
+/** 收集 `<ruby>` 的注音文本（`<rt>` 串联；`<rp>` 括注沿用旧规则忽略） */
+function rubyAnnotationTextOf(el: Element): string {
+  const parts: string[] = [];
+  for (const rt of el.querySelectorAll("rt")) {
+    const t = (rt.textContent ?? "").replace(/\s+/g, " ").trim();
+    if (t) parts.push(t);
+  }
+  return parts.join(" ");
+}
+
 async function walkInlineNodes(
   parent: Node,
   acc: { text: string },
@@ -684,6 +866,23 @@ async function walkInlineNodes(
     }
     /** 注音/括注：不并入正文，避免「第一折」旁多出拼音或半角括号 */
     if (tag === "rt" || tag === "rp") {
+      continue;
+    }
+    /** 注音 base/注音文本一起记入 `<span rt>` 自定界标记（阅读器 ViewZone 渲染） */
+    if (tag === "ruby") {
+      const inner = { text: "" };
+      await walkInlineNodes(
+        el,
+        inner,
+        htmlDirInZip,
+        currentDocZipPath,
+        ctx,
+        () => {},
+      );
+      const rt = rubyAnnotationTextOf(el);
+      const mark = formatRubyAnnotationMark(inner.text, rt);
+      if (mark) acc.text += mark;
+      else if (inner.text) acc.text += inner.text;
       continue;
     }
     if (tag === "a") {
@@ -795,6 +994,11 @@ async function paragraphToLines(
   anchorIdFallback?: string | null,
 ): Promise<void> {
   const acc = { text: "" };
+  // 段落样式标记（居中/小一号）：标题行不打标（章节管线不感知该标记）
+  if (!/^h[1-6]$/.test(p.tagName.toLowerCase())) {
+    const styleMark = formatLineStyleMark(computeParagraphLineStyle(p, ctx));
+    if (styleMark) acc.text += styleMark;
+  }
   const selfId =
     p.getAttribute("id")?.trim() || p.getAttribute("name")?.trim() || "";
   const idAttr = selfId || anchorIdFallback?.trim() || "";
@@ -896,6 +1100,23 @@ async function paragraphToLines(
         ctx,
         flushTextLines,
       );
+      return;
+    }
+    /** 注音 base/注音文本一起记入 `<span rt>` 自定界标记（阅读器 ViewZone 渲染） */
+    if (tag === "ruby") {
+      const inner = { text: "" };
+      await walkInlineNodes(
+        el,
+        inner,
+        htmlDirInZip,
+        currentDocZipPath,
+        ctx,
+        () => {},
+      );
+      const rt = rubyAnnotationTextOf(el);
+      const mark = formatRubyAnnotationMark(inner.text, rt);
+      if (mark) acc.text += mark;
+      else if (inner.text) acc.text += inner.text;
       return;
     }
     const nestedImg = el.querySelector("img, image");
@@ -1226,6 +1447,7 @@ async function xhtmlToLines(
   currentDocZipPath: string,
 ): Promise<string[]> {
   const doc = parseEpubHtmlDocument(html);
+  ctx.docCssRules = await collectDocCssRules(doc, ctx.zip, htmlDirInZip);
   const body = doc.querySelector("body");
   const out: string[] = [];
   if (body) {
@@ -1318,6 +1540,7 @@ export async function convertLoadedEpubZip(
     linkStem: "",
     zipPathToLinkStem: new Map(),
     fragments,
+    docCssRules: [],
   };
 
   const lines: string[] = [];

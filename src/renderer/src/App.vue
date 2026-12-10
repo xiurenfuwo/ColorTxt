@@ -2376,6 +2376,18 @@ afterStreamFullTextInstalled = async () => {
       imgAnchors.deletedOriginalLineNumbersDesc,
     );
   }
+  // 注音行删行在插图之后：行号基于删图后的当前展示行，同步补 shift
+  const rubyAnchors = readerRef.value?.applyRubyMarkZones?.(
+    physicalReaderPath.value,
+  );
+  if (rubyAnchors?.deletedOriginalLineNumbersDesc?.length) {
+    stream.removeFilteredDisplayLinesAtOriginalIndices(
+      rubyAnchors.deletedOriginalLineNumbersDesc,
+    );
+    readerRef.value?.shiftPendingEbookSidecarForDeletedDisplayLines?.(
+      rubyAnchors.deletedOriginalLineNumbersDesc,
+    );
+  }
   stream.resyncFormattedDisplayLinesFromReader?.();
   if (currentFileIsMarkdown.value && !readerEditMode.value) {
     await readerRef.value?.applyMarkdownInternalLinks?.();

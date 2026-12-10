@@ -36,6 +36,12 @@ import {
 } from "../monaco/readerImageViewZones";
 import { collectBlockMarkdownImageLines } from "../markdown/markdownImages";
 import {
+  replaceRubyMarkLinesWithViewZones,
+  removeRubyViewZonesById,
+  syncRubyViewZonesLayout,
+  type ReplaceRubyMarksResult,
+} from "../monaco/readerRubyViewZones";
+import {
   atxHeadingPrefixLength,
   formatMarkdownHeadingLineForDisplay,
 } from "../markdown/markdownChapter";
@@ -111,6 +117,12 @@ import ReaderSelectionToolbar from "./ReaderSelectionToolbar.vue";
 import ReaderNoteInputPanel from "./ReaderNoteInputPanel.vue";
 import ReaderDictionaryPopup from "./ReaderDictionaryPopup.vue";
 import ReaderTranslatePopup from "./ReaderTranslatePopup.vue";
+import ReaderFootnotePopup from "./ReaderFootnotePopup.vue";
+import {
+  computeFloatPlacement,
+  getRangeViewportAnchor,
+} from "../reader/readerHighlightGeometry";
+import type { ReaderFootnotePopupRequest } from "../composables/useReaderEbookInternalLinks";
 import type { DictionarySettings } from "@shared/dictionaryTypes";
 import { mergeDictionarySettings } from "../constants/dictionarySettings";
 import type { WebSearchSettings } from "@shared/webSearchTypes";
@@ -1080,6 +1092,7 @@ async function loadReaderEditFromDisk() {
       };
     })();
   disposeEbookInternalLinks();
+  disposeRubyViewZones();
   await applyEmbeddedImageAnchors(null);
   readerEditSuppressDirty = true;
   m.setValue(r.text);
@@ -1743,6 +1756,8 @@ const {
   clearPendingEbookSidecar,
   getEbookLeadingLinkLabelsByDisplayLine,
   tryJumpEbookInternalLinkFromPoint,
+  getEbookLinkHitsByDisplayLines,
+  activateEbookLinkTargetFromZone,
   shiftHitColumnsAfterChapterTitleEdit,
   invalidateAndSyncViewportDecorations,
 } = useReaderEbookInternalLinks({
@@ -1754,6 +1769,7 @@ const {
   compressBlankLines: () => props.compressBlankLines === true,
   beginProgrammaticScroll,
   jumpToBookmarkLine: (line, smooth) => jumpToBookmarkLine(line, smooth),
+  openFootnotePopup: (request) => openFootnotePopupAt(request),
 });
 
 /** 与设置「平滑滚动」一致：关闭时一律立即滚动 */
@@ -1761,6 +1777,129 @@ function monacoScrollType(wantSmooth: boolean): monaco.editor.ScrollType {
   return wantSmooth && props.monacoSmoothScrolling
     ? monaco.editor.ScrollType.Smooth
     : monaco.editor.ScrollType.Immediate;
+}
+
+/** —— 注释弹窗（点击 noteref 弹出脚注正文） —— */
+const FOOTNOTE_POPUP_W = 420;
+const FOOTNOTE_POPUP_MAX_H = 420;
+const FOOTNOTE_POPUP_MIN_H = 140;
+const FOOTNOTE_POPUP_GAP = 6;
+const FOOTNOTE_POPUP_MARGIN = 8;
+
+const footnotePopupOpen = ref(false);
+const footnotePopupTitle = ref("注");
+const footnotePopupText = ref("");
+const footnotePopupCenterX = ref(0);
+const footnotePopupTop = ref(0);
+const footnotePopupOpenDownward = ref(false);
+const footnotePopupMaxHeight = ref(FOOTNOTE_POPUP_MAX_H);
+const footnotePopupJumpDisplayLine = ref(0);
+let footnotePopupScrollDisposable: monaco.IDisposable | null = null;
+
+function closeFootnotePopup() {
+  footnotePopupOpen.value = false;
+  footnotePopupText.value = "";
+  footnotePopupJumpDisplayLine.value = 0;
+  footnotePopupScrollDisposable?.dispose();
+  footnotePopupScrollDisposable = null;
+}
+
+function jumpFromFootnotePopup() {
+  const line = footnotePopupJumpDisplayLine.value;
+  closeFootnotePopup();
+  if (line >= 1) jumpToBookmarkLine(line, true);
+}
+
+/** 打开时按最大可用高度定一次位置与 maxHeight；编辑器滚动即关闭（浮层锚在点击处） */
+function openFootnotePopupAt(request: ReaderFootnotePopupRequest): boolean {
+  const e = editor.value;
+  const m = model.value;
+  if (!e || !m) return false;
+  const label = request.label?.trim();
+  footnotePopupTitle.value = label && label !== "·" ? label : "注";
+  footnotePopupText.value = request.text;
+  footnotePopupJumpDisplayLine.value = request.targetDisplayLine;
+
+  const dom = e.getDomNode();
+  const clip = dom
+    ? (() => {
+        const r = dom.getBoundingClientRect();
+        return { top: r.top, left: r.left, right: r.right, bottom: r.bottom };
+      })()
+    : {
+        top: 0,
+        left: 0,
+        right: window.innerWidth,
+        bottom: window.innerHeight,
+      };
+  const anchor = getRangeViewportAnchor(e, m, request.anchorRange);
+  if (!anchor) {
+    // 锚点不可用：退回点击点附近，按窗口钳制
+    footnotePopupCenterX.value = Math.max(
+      FOOTNOTE_POPUP_W / 2 + 12,
+      Math.min(request.clientX, window.innerWidth - FOOTNOTE_POPUP_W / 2 - 12),
+    );
+    footnotePopupOpenDownward.value =
+      request.clientY + FOOTNOTE_POPUP_MAX_H < window.innerHeight;
+    footnotePopupTop.value = request.clientY;
+    footnotePopupMaxHeight.value = footnotePopupOpenDownward
+      ? window.innerHeight - FOOTNOTE_POPUP_MARGIN - request.clientY
+      : request.clientY - FOOTNOTE_POPUP_MARGIN;
+  } else {
+    const spaceAbove = Math.max(
+      0,
+      anchor.anchorTop -
+        FOOTNOTE_POPUP_GAP -
+        (clip.top + FOOTNOTE_POPUP_MARGIN),
+    );
+    const spaceBelow = Math.max(
+      0,
+      clip.bottom - FOOTNOTE_POPUP_MARGIN - (anchor.lineBottom + FOOTNOTE_POPUP_GAP),
+    );
+    const placeHeight = Math.min(
+      FOOTNOTE_POPUP_MAX_H,
+      Math.max(spaceAbove, spaceBelow, FOOTNOTE_POPUP_MIN_H),
+    );
+    const base = {
+      selectionCenterX: anchor.selectionCenterX,
+      anchorTop: anchor.anchorTop,
+      lineBottom: anchor.lineBottom,
+      floatHeight: placeHeight,
+      floatWidth: FOOTNOTE_POPUP_W,
+      gap: FOOTNOTE_POPUP_GAP,
+      margin: FOOTNOTE_POPUP_MARGIN,
+    };
+    let placed = computeFloatPlacement({ ...base, clip });
+    const rightEdge = placed.centerX + FOOTNOTE_POPUP_W / 2;
+    const windowRightLimit = window.innerWidth - FOOTNOTE_POPUP_MARGIN;
+    if (rightEdge > windowRightLimit + 0.5) {
+      placed = computeFloatPlacement({
+        ...base,
+        clip: {
+          top: clip.top,
+          bottom: clip.bottom,
+          left: 0,
+          right: window.innerWidth,
+        },
+      });
+    }
+    footnotePopupCenterX.value = placed.centerX;
+    footnotePopupTop.value = placed.rootTop;
+    footnotePopupOpenDownward.value = placed.openDownward;
+    const avail = placed.openDownward
+      ? clip.bottom - FOOTNOTE_POPUP_MARGIN - placed.rootTop
+      : placed.rootTop - (clip.top + FOOTNOTE_POPUP_MARGIN);
+    footnotePopupMaxHeight.value = Math.min(
+      FOOTNOTE_POPUP_MAX_H,
+      Math.max(FOOTNOTE_POPUP_MIN_H, avail),
+    );
+  }
+  footnotePopupOpen.value = true;
+  footnotePopupScrollDisposable?.dispose();
+  footnotePopupScrollDisposable = e.onDidScrollChange(() => {
+    closeFootnotePopup();
+  });
+  return true;
 }
 
 /**
@@ -1923,6 +2062,37 @@ function isMarkdownReaderPath(filePath: string): boolean {
   return /\.md$/i.test(filePath.trim());
 }
 
+const rubyZoneIds = ref<string[]>([]);
+
+function disposeRubyViewZones() {
+  const e = editor.value;
+  if (e && rubyZoneIds.value.length > 0) {
+    removeRubyViewZonesById(e, rubyZoneIds.value);
+  }
+  rubyZoneIds.value = [];
+}
+
+/** epub `<ruby>` 注音：只读态把含注音行替换为 ViewZone 渲染（编辑态跳过） */
+function applyRubyMarkZones(
+  convertedTxtAbsPath: string | null,
+): ReplaceRubyMarksResult {
+  disposeRubyViewZones();
+  const p = convertedTxtAbsPath?.trim();
+  const e = editor.value;
+  if (!p || !e) return { zoneIds: [], deletedOriginalLineNumbersDesc: [] };
+  if (props.readerEditMode || !isMarkdownReaderPath(p)) {
+    return { zoneIds: [], deletedOriginalLineNumbersDesc: [] };
+  }
+  const result = replaceRubyMarkLinesWithViewZones(monaco, e, {
+    getLinkHitsForLine: (line) =>
+      getEbookLinkHitsByDisplayLines([line]).get(line) ?? [],
+    onZoneLinkClick: (info) => activateEbookLinkTargetFromZone(info),
+    ordinalBase: imageViewZoneIds.value.length,
+  });
+  rubyZoneIds.value = result.zoneIds;
+  return result;
+}
+
 async function applyEmbeddedImageAnchors(
   convertedTxtAbsPath: string | null,
 ): Promise<ReplaceImgAnchorsResult> {
@@ -1949,6 +2119,7 @@ function clear(opts?: ReaderClearOptions) {
   disposeAnnotationDecorations();
   clearPendingEbookSidecar();
   disposeImageViewZones();
+  disposeRubyViewZones();
   imageLightboxSrc.value = "";
   streamCarriageReturnPending = false;
   lastChapterTitleDecorationsLineKey = "";
@@ -2204,6 +2375,10 @@ function setFontSize(fontSize: number) {
       lineHeightMultiple,
     }),
   );
+  // 注音行 ViewZone 高度随字号变化，重套字体并重测
+  if (rubyZoneIds.value.length > 0) {
+    syncRubyViewZonesLayout(monaco, e, rubyZoneIds.value);
+  }
   if (smartFormatReviewActive.value) {
     syncDiffEditorTypography();
   }
@@ -2220,6 +2395,10 @@ function setLineHeightMultiple(multiple: number) {
       lineHeightMultiple,
     }),
   );
+  // 注音行 ViewZone 高度随行高倍率变化，重测
+  if (rubyZoneIds.value.length > 0) {
+    syncRubyViewZonesLayout(monaco, e, rubyZoneIds.value);
+  }
   if (smartFormatReviewActive.value) {
     syncDiffEditorTypography();
   }
@@ -2257,6 +2436,9 @@ async function setLineSpacingPx(px: number): Promise<void> {
     if (e && imageViewZoneIds.value.length > 0) {
       // 独占行插图已删物理行，段间距改动时同步 ViewZone 底部空隙
       syncReaderImageViewZonesLineSpacing(e, imageViewZoneIds.value);
+    }
+    if (e && rubyZoneIds.value.length > 0) {
+      syncRubyViewZonesLayout(monaco, e, rubyZoneIds.value);
     }
   });
 }
@@ -4596,6 +4778,7 @@ defineExpose({
   getSerializedEditorViewState,
   restoreEditorViewState,
   applyEmbeddedImageAnchors,
+  applyRubyMarkZones,
   applyMarkdownInternalLinks,
   setPendingEbookInternalLinkSidecar,
   shiftPendingEbookSidecarForDeletedDisplayLines,
@@ -4907,6 +5090,28 @@ onMounted(() => {
           }
         }
       }
+      // 注音 ViewZone 行内链接（点击翻页模式下也须可点；捕获阶段直接激活）
+      const rubyLinkEl =
+        ev.target instanceof Element
+          ? ev.target.closest(".readerRubyZoneLink")
+          : null;
+      if (rubyLinkEl instanceof HTMLElement && editorHost?.contains(rubyLinkEl)) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        const anchorLineText = rubyLinkEl
+          .closest(".readerRubyViewZoneFrame")
+          ?.getAttribute("data-colortxt-anchor-line");
+        activateEbookLinkTargetFromZone({
+          targetId: rubyLinkEl.dataset.colortxtTarget ?? "",
+          label: rubyLinkEl.dataset.colortxtLabel || undefined,
+          iconRel: rubyLinkEl.dataset.colortxtIconRel || undefined,
+          externalUrl: rubyLinkEl.dataset.colortxtExternal || undefined,
+          clientX: ev.clientX,
+          clientY: ev.clientY,
+          anchorDisplayLine: Math.max(1, Number(anchorLineText ?? "1") || 1),
+        });
+        return;
+      }
       if (readerClickTurnPageActive.value) {
         if (
           isClickModeIgnoredTarget(ev.target, ev.clientX, ev.clientY)
@@ -5033,6 +5238,7 @@ onBeforeUnmount(() => {
   clearReadingRulerFade();
   notifyChapterStickyFoldingRanges = null;
   disposeEbookInternalLinks();
+  closeFootnotePopup();
   cancelImageViewZoneScrollRender();
   removeHlGlobalListeners?.();
   removeHlGlobalListeners = null;
@@ -5316,6 +5522,19 @@ watch(smartFormatReviewActive, (active) => {
           @close="closeTranslatePopup"
           @open-translate-manage="emit('openTranslateManage')"
           @update:settings="emit('update:translationSettings', $event)"
+        />
+      </div>
+      <div>
+        <ReaderFootnotePopup
+          :open="footnotePopupOpen"
+          :title="footnotePopupTitle"
+          :text="footnotePopupText"
+          :float-center-x="footnotePopupCenterX"
+          :float-root-top="footnotePopupTop"
+          :open-downward="footnotePopupOpenDownward"
+          :max-height="footnotePopupMaxHeight"
+          @close="closeFootnotePopup"
+          @jump="jumpFromFootnotePopup"
         />
       </div>
     </div>
