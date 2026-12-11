@@ -1,7 +1,7 @@
 {
   "name": "colortxt",
   "private": true,
-  "version": "3.8.14",
+  "version": "3.8.18",
   "description": "一款会给内容上色的本地 TXT 小说阅读器，带给你不一样的阅读体验！",
   "type": "module",
   "main": "dist/main/index.js",
@@ -55,7 +55,7 @@
     "d3-cloud": "^1.2.7",
     "d3-scale": "^4.0.2",
     "electron": "35.4.0",
-    "electron-builder": "^26.0.12",
+    "electron-builder": "^26.18.0",
     "electron-vite": "^3.0.0",
     "heic-convert": "^2.1.0",
     "https-proxy-agent": "^7.0.6",
@@ -88,7 +88,7 @@
     "beforePack": "scripts/electron-before-pack.mjs",
     "onNodeModuleFile": "scripts/electron-on-node-module-file.mjs",
     "toolsets": {
-      "appimage": "1.0.2"
+      "appimage": "1.0.3"
     },
     "directories": {
       "output": "release"

@@ -1035,11 +1035,17 @@ const footerPathMenuCloseEnabled = computed(() =>
   Boolean(currentFile.value),
 );
 
-/** 主进程 `iconv.encode` 使用的编码名 */
+/** 主进程写出 / 底栏用的编码名（保留 GB2312/GBK/GB18030，勿一律改成 gb18030） */
 function normalizeIpcEncoding(raw: string): string {
-  const u = raw.trim().toLowerCase().replace(/\s+/g, "");
+  const u = raw.trim().toLowerCase().replace(/\s+/g, "").replace(/_/g, "-");
   if (!u || u === "utf-8" || u === "utf8") return "utf8";
-  if (u === "gb2312") return "gb2312";
+  if (u === "gb2312" || u === "gb-2312" || u === "csgb2312") return "gb2312";
+  if (u === "gbk" || u === "cp936" || u === "windows-936" || u === "ms936") {
+    return "gbk";
+  }
+  if (u === "gb18030") return "gb18030";
+  if (u === "utf-16le" || u === "utf16le" || u === "utf-16-le") return "utf16le";
+  if (u === "utf-16be" || u === "utf16be" || u === "utf-16-be") return "utf16be";
   return raw.trim() || "utf8";
 }
 
@@ -2286,6 +2292,7 @@ const {
   onUnfavoriteHighlightTerm,
   onCommitHighlightGroup,
   onMergeHighlightGroups,
+  onMergeSameColorHighlightGroups,
   onSplitHighlightTerm,
   clearCurrentFileHighlightTerms,
   onExportBookHighlightsJson,
@@ -2418,8 +2425,15 @@ function onProbeLineChangeForTimedScroll(
   probeLine: number,
   fromReadingScroll?: boolean,
   fromAnyScroll?: boolean,
+  skipChapterFollow?: boolean,
+  chapterIndexOnly?: boolean,
 ) {
-  onProbeLineChange(probeLine, fromReadingScroll);
+  onProbeLineChange(
+    probeLine,
+    fromReadingScroll,
+    skipChapterFollow,
+    chapterIndexOnly,
+  );
   if (fromAnyScroll === true) nudgeTimedScrollTimer();
 }
 
@@ -2750,7 +2764,7 @@ function onAiSmartFormatSelection() {
   void runAiSmartFormat("selection");
 }
 
-async function onFooterSaveFileAsEncoding(codec: "utf8" | "gb2312") {
+async function onFooterSaveFileAsEncoding(codec: "utf8" | "gbk") {
   void (await saveReaderBufferWithIpcEncoding(codec));
 }
 
@@ -3727,6 +3741,7 @@ useAppWindowBindings({
   readerLetterSpacingPx,
   monacoFontFamily,
   fileEncoding,
+  readerSaveEncoding,
   loading,
   loadingProgressPercent,
   pendingRestorePhysicalLine,
@@ -3781,6 +3796,9 @@ useAppWindowBindings({
   },
   editSelectedText: () => {
     readerRef.value?.tryOpenPartialEditFromSelection?.();
+  },
+  showSelectionToolbar: () => {
+    readerRef.value?.requestShowSelectionToolbar?.();
   },
   scrollDownLine: () => readerRef.value?.scrollByLineStep?.(1),
   scrollUpLine: () => readerRef.value?.scrollByLineStep?.(-1),
@@ -4055,6 +4073,7 @@ useAppShellThemeWatch({
           @unfavorite-highlight-term="onUnfavoriteHighlightTerm"
           @commit-highlight-group="onCommitHighlightGroup"
           @merge-highlight-groups="onMergeHighlightGroups"
+          @merge-same-color-highlight-groups="onMergeSameColorHighlightGroups"
           @split-highlight-term="onSplitHighlightTerm"
           @clear-highlights="clearCurrentFileHighlightTerms"
           @export-book-highlights-json="onExportBookHighlightsJson"
@@ -4159,6 +4178,7 @@ useAppShellThemeWatch({
           :markdown-image-height-px="markdownImageHeightPx"
           :reader-click-mode-alt-held="clickModeAltHeld"
           :selection-toolbar-buttons="selectionToolbarButtons"
+          :shortcut-bindings="shortcutBindings"
           :dictionary-settings="dictionarySettings"
           :web-search-settings="webSearchSettings"
           :translation-settings="translationSettings"

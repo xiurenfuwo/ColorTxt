@@ -7,6 +7,7 @@ import {
   shallowRef,
   watch,
   nextTick,
+  type ComponentPublicInstance,
 } from "vue";
 import * as monaco from "monaco-editor";
 import kingHwaFontUrl from "../assets/KingHwa_OldSong_3.0.ttf?url";
@@ -195,6 +196,9 @@ import {
   defaultSelectionToolbarButtons,
   type SelectionToolbarButtons,
 } from "../constants/selectionToolbar";
+import type { ShortcutBindingMap } from "../services/shortcutRegistry";
+import { acceleratorToDisplayText } from "../services/shortcutUtils";
+import type { ContextMenuItem } from "./AppContextMenu.vue";
 import { annotationMarkerCssRules } from "../reader/readerAnnotationDecor";
 import { floorReadingPercentFromScrollRatio } from "../utils/format";
 import { whenSystemFontFacesReady } from "../utils/systemFontCatalog";
@@ -298,10 +302,22 @@ const diffReviewContextMenuItems = computed(() => {
   ];
 });
 
-const editorEditContextMenuItems = computed(() => {
+const isMacPlatform = /mac|iphone|ipad|ipod/i.test(navigator.platform || "");
+
+function clipboardAccel(key: "X" | "C" | "V" | "A"): string {
+  const accel = isMacPlatform ? "Command" : "Control";
+  return acceleratorToDisplayText(`${accel}+${key}`, isMacPlatform);
+}
+
+function boundShortcutLabel(action: keyof ShortcutBindingMap): string {
+  const raw = props.shortcutBindings?.[action];
+  return raw ? acceleratorToDisplayText(raw, isMacPlatform) : "";
+}
+
+const editorEditContextMenuItems = computed((): ContextMenuItem[] => {
   const engines = props.webSearchSettings?.engines ?? [];
   const hasSelection = editorEditContextMenuHasSelection.value;
-  const webSearchItem = {
+  const webSearchItem: ContextMenuItem = {
     id: "web-search",
     label: "网络搜索",
     iconHtml: icons.browser,
@@ -320,23 +336,12 @@ const editorEditContextMenuItems = computed(() => {
       },
     ],
   };
-  const items: Array<{
-    id: string;
-    label?: string;
-    separator?: boolean;
-    disabled?: boolean;
-    iconHtml?: string;
-    children?: Array<{
-      id: string;
-      label?: string;
-      disabled?: boolean;
-      separator?: boolean;
-    }>;
-  }> = [];
+  const items: ContextMenuItem[] = [];
   if (!props.readerEditMode) {
     items.push({
       id: "copy",
       label: "复制",
+      shortcut: clipboardAccel("C"),
       disabled: !hasSelection,
     });
     items.push({ id: "sep-select-all", separator: true });
@@ -347,22 +352,34 @@ const editorEditContextMenuItems = computed(() => {
         disabled: !canSelectCurrentChapter(editorEditContextMenuAnchorLine.value),
       });
     }
-    items.push({ id: "selectAll", label: "全选" });
+    items.push({
+      id: "selectAll",
+      label: "全选",
+      shortcut: clipboardAccel("A"),
+    });
     items.push({ id: "sep-web-search", separator: true });
+    items.push({
+      id: "show-selection-toolbar",
+      label: "选区工具条",
+      shortcut: boundShortcutLabel("showSelectionToolbar"),
+      disabled: !hasSelection,
+    });
+    items.push({ id: "sep-after-selection-toolbar", separator: true });
     items.push(webSearchItem);
     items.push({ id: "sep-edit", separator: true });
     items.push({
       id: "edit-selection",
       label: "编辑选中文本",
       iconHtml: icons.edit,
+      shortcut: boundShortcutLabel("editSelectedText"),
       disabled: !hasSelection,
     });
     return items;
   }
   items.push(
-    { id: "cut", label: "剪切" },
-    { id: "copy", label: "复制" },
-    { id: "paste", label: "粘贴" },
+    { id: "cut", label: "剪切", shortcut: clipboardAccel("X") },
+    { id: "copy", label: "复制", shortcut: clipboardAccel("C") },
+    { id: "paste", label: "粘贴", shortcut: clipboardAccel("V") },
   );
   items.push({ id: "sep-select-all", separator: true });
   if (props.showSelectChapterMenuItem !== false) {
@@ -372,8 +389,19 @@ const editorEditContextMenuItems = computed(() => {
       disabled: !canSelectCurrentChapter(editorEditContextMenuAnchorLine.value),
     });
   }
-  items.push({ id: "selectAll", label: "全选" });
+  items.push({
+    id: "selectAll",
+    label: "全选",
+    shortcut: clipboardAccel("A"),
+  });
   items.push({ id: "sep-web-search", separator: true });
+  items.push({
+    id: "show-selection-toolbar",
+    label: "选区工具条",
+    shortcut: boundShortcutLabel("showSelectionToolbar"),
+    disabled: !hasSelection,
+  });
+  items.push({ id: "sep-after-selection-toolbar", separator: true });
   items.push(webSearchItem);
   if (
     props.aiFeaturesEnabled &&
@@ -420,6 +448,57 @@ const imageLightboxSrc = ref("");
 const imageViewZoneIds = ref<string[]>([]);
 /** 滚动时与 View Zone 合成对齐：取消未执行的 rAF，避免 dispose 后仍 render */
 let imageViewZoneScrollRenderRaf: number | null = null;
+/**
+ * 有块级插图 ViewZone 时：正文区宽度变化（侧栏/全屏/拖宽）会因折行 + 固定高度 Zone
+ * 导致 scrollTop 对应内容漂移。滚动时记下稳定锚点，宽度变后再恢复（无图不处理）。
+ * @see https://github.com/ssnangua/ColorTxt/issues/118
+ */
+let imageVpWidthLastContentWidth = -1;
+let imageVpWidthStableAnchor: ReaderViewportRestoreAnchor | null = null;
+let imageVpWidthRestoreAnchor: ReaderViewportRestoreAnchor | null = null;
+let imageVpWidthDirty = false;
+let imageVpWidthRestoring = false;
+let imageVpWidthRestoreGen = 0;
+let imageVpWidthPreserveRo: ResizeObserver | null = null;
+/** 宽度恢复后等插图区高度停稳再补拉一次阅读锚点（不推章节列表居中） */
+let imageVpWidthSettleTimer: ReturnType<typeof setTimeout> | null = null;
+let imageVpWidthSettleAnchor: ReaderViewportRestoreAnchor | null = null;
+let imageVpWidthSettling = false;
+/** 停稳后再压制一段时间：吃掉最大化后晚到的高度重排探针 */
+let imageVpWidthChapterHoldTimer: ReturnType<typeof setTimeout> | null = null;
+const IMAGE_VP_WIDTH_SETTLE_SYNC_MS = 120;
+const IMAGE_VP_WIDTH_CHAPTER_HOLD_MS = 280;
+
+/** 插图宽度锚点恢复整段：进度可更新，章节列表跟章/居中一律跳过 */
+function isImageViewportChapterFollowSuppressed(): boolean {
+  return (
+    imageVpWidthDirty ||
+    imageVpWidthRestoring ||
+    imageVpWidthSettling ||
+    imageVpWidthSettleTimer != null ||
+    imageVpWidthChapterHoldTimer != null
+  );
+}
+
+function clearImageViewportChapterHoldTimer() {
+  if (imageVpWidthChapterHoldTimer) {
+    clearTimeout(imageVpWidthChapterHoldTimer);
+    imageVpWidthChapterHoldTimer = null;
+  }
+}
+
+/** 按冻结锚点静默校正当前章（不居中列表） */
+function emitChapterIndexFromImageAnchor(anchor: ReaderViewportRestoreAnchor) {
+  const line = Math.max(1, Math.floor(anchor.physicalLine));
+  emit("probeLineChange", line, false, false, false, true);
+}
+
+function beginImageViewportChapterHold() {
+  clearImageViewportChapterHoldTimer();
+  imageVpWidthChapterHoldTimer = setTimeout(() => {
+    imageVpWidthChapterHoldTimer = null;
+  }, IMAGE_VP_WIDTH_CHAPTER_HOLD_MS);
+}
 
 const voiceReadScrollLocked = computed(
   () => props.voiceReadScrollLocked === true,
@@ -480,9 +559,27 @@ let pageTurnStickyAlignGen = 0;
 
 /** 上次已写入的章节标题行内装饰对应的「章节行号序列」键；相同时可跳过 `collection.set`（仅着色，不含留白） */
 let lastChapterTitleDecorationsLineKey = "";
+/** 粘性大纲快照键；编辑态输入章节未变时跳过 notify / 关开 sticky，避免标题闪烁 */
+let lastStickyOutlineKey = "";
 
 function chapterLineNumbersKey(lineNumbers: readonly number[]): string {
   return lineNumbers.join("\0");
+}
+
+function chapterStickyOutlineKey(
+  chapters: ReadonlyArray<{
+    lineNumber: number;
+    title: string;
+    headingLevel?: number;
+    tocOrder?: number;
+  }>,
+): string {
+  return chapters
+    .map(
+      (c) =>
+        `${c.lineNumber}\t${c.headingLevel ?? 0}\t${c.tocOrder ?? ""}\t${c.title}`,
+    )
+    .join("\n");
 }
 
 const languageId = "txtr-text";
@@ -613,6 +710,8 @@ const props = withDefaults(
     aiFeaturesEnabled?: boolean;
     /** 选区工具条可选按钮显示（设置 → 阅读 → 工具条） */
     selectionToolbarButtons?: SelectionToolbarButtons;
+    /** 窗口快捷键绑定（右键菜单显示加速键等） */
+    shortcutBindings?: ShortcutBindingMap | null;
     /** 词典设置（查词浮层） */
     dictionarySettings?: DictionarySettings;
     /** 网络搜索引擎（右键子菜单） */
@@ -655,6 +754,7 @@ const props = withDefaults(
     readingRulerTransitionEnabled: defaultReadingRulerTransitionEnabled,
     markdownImageHeightPx: defaultMarkdownImageHeightPx,
     selectionToolbarButtons: () => ({ ...defaultSelectionToolbarButtons }),
+    shortcutBindings: null,
     dictionarySettings: () => mergeDictionarySettings(undefined),
     webSearchSettings: () => mergeWebSearchSettings(undefined),
     translationSettings: () => mergeTranslationSettings(undefined),
@@ -703,6 +803,16 @@ const emit = defineEmits<{
     fromReadingScroll?: boolean,
     /** 任意滚动，含侧栏跳转 / 切章 / 定时滚动自身 */
     fromAnyScroll?: boolean,
+    /**
+     * 插图宽度锚点恢复期间：仍更新进度/探针行，但不改当前章、不居中章节列表
+     *（对齐无此特殊逻辑时 Monaco 默认不因换宽去推侧栏居中）
+     */
+    skipChapterFollow?: boolean,
+    /**
+     * 仅按该行校正 activeChapterIdx，并抑制章节列表滚动
+     *（用于恢复流程起止：纠正已被中间态改错的当前章，但不居中列表）
+     */
+    chapterIndexOnly?: boolean,
   ];
   viewportTopLineChange: [lineNumber: number];
   viewportEndLineChange: [lineNumber: number];
@@ -710,7 +820,9 @@ const emit = defineEmits<{
   /** 仅布局变化（段间距 / 换行优化等）且视口锚点已恢复；供侧栏章节列表强制重居中 */
   layoutViewportRestored: [];
   addHighlightTerm: [payload: { text: string; colorIndex: number }];
-  removeHighlightTerm: [payload: { text: string }];
+  removeHighlightTerm: [
+    payload: { text: string; skipConfirm?: boolean },
+  ];
   upsertReaderAnnotation: [annotation: ReaderAnnotationRecord];
   removeReaderAnnotation: [id: string];
   updateLineationLastColor: [
@@ -950,6 +1062,23 @@ const {
   disposeAnnotationDecorations,
   onSelectionChangedDuringInteraction,
 } = readerAnn;
+
+/** 模板挂载到 composable 持有的根节点 ref（供点击外部关闭）；显式读取以免 TS6133） */
+function bindDictionaryPopupRootRef(
+  el: Element | ComponentPublicInstance | null,
+) {
+  dictionaryPopupRootRef.value = el instanceof HTMLElement ? el : null;
+}
+
+function bindTranslatePopupRootRef(
+  el: Element | ComponentPublicInstance | null,
+) {
+  translatePopupRootRef.value = el instanceof HTMLElement ? el : null;
+}
+
+function bindFloatRootRef(el: Element | ComponentPublicInstance | null) {
+  floatRootRef.value = el instanceof HTMLElement ? el : null;
+}
 
 const smartFormatReviewScopeLabel = computed(() => {
   const s = props.smartFormatReviewSession;
@@ -1269,6 +1398,7 @@ function captureViewportRestoreAnchor(opts?: {
 function restoreViewportToRestoreAnchor(
   anchor: ReaderViewportRestoreAnchor,
   displayLineToPhysicalLine?: readonly number[],
+  isStale?: () => boolean,
 ): Promise<void> {
   const e = editor.value;
   const m = model.value;
@@ -1276,7 +1406,15 @@ function restoreViewportToRestoreAnchor(
 
   return new Promise((resolve) => {
     requestAnimationFrame(() => {
+      if (isStale?.()) {
+        resolve();
+        return;
+      }
       requestAnimationFrame(() => {
+        if (isStale?.()) {
+          resolve();
+          return;
+        }
         beginProgrammaticScroll();
         const scrollTop = computeScrollTopForReaderViewportRestoreAnchor(
           e,
@@ -1299,6 +1437,10 @@ function restoreViewportToRestoreAnchor(
           jumpToLine(1, false);
         }
         void nextTick(() => {
+          if (isStale?.()) {
+            resolve();
+            return;
+          }
           normalizeScrollAfterEmbeddedViewZones();
           emitProbeLine(false);
           e.focus();
@@ -1962,6 +2104,7 @@ async function setFullText(
     }
     /** `setValue` 整文替换会使行内装饰失效；须使下次 `setChapters` 强制重建（仅切换行首缩进时行号不变） */
     lastChapterTitleDecorationsLineKey = "";
+    lastStickyOutlineKey = "";
     if (heavy) {
       const langId = m.getLanguageId();
       const nextModel = monaco.editor.createModel(
@@ -2049,6 +2192,204 @@ function cancelImageViewZoneScrollRender() {
   }
 }
 
+function clearImageViewportWidthPreserveState() {
+  if (imageVpWidthSettleTimer) {
+    clearTimeout(imageVpWidthSettleTimer);
+    imageVpWidthSettleTimer = null;
+  }
+  clearImageViewportChapterHoldTimer();
+  imageVpWidthSettleAnchor = null;
+  imageVpWidthSettling = false;
+  imageVpWidthRestoreGen++;
+  imageVpWidthLastContentWidth = -1;
+  imageVpWidthStableAnchor = null;
+  imageVpWidthRestoreAnchor = null;
+  imageVpWidthDirty = false;
+  imageVpWidthRestoring = false;
+}
+
+function scheduleImageViewportSettleSync(
+  anchor: ReaderViewportRestoreAnchor,
+  gen: number,
+) {
+  imageVpWidthSettleAnchor = anchor;
+  if (imageVpWidthSettleTimer) {
+    clearTimeout(imageVpWidthSettleTimer);
+    imageVpWidthSettleTimer = null;
+  }
+  imageVpWidthSettleTimer = setTimeout(() => {
+    imageVpWidthSettleTimer = null;
+    void runImageViewportSettleSync(gen);
+  }, IMAGE_VP_WIDTH_SETTLE_SYNC_MS);
+}
+
+/**
+ * 最大化等场景：宽度恢复后 ViewZone 高度可能仍在变且不改 contentWidth。
+ * 停稳后再按同一锚点拉一次阅读区；不发 layoutViewportRestored、不跟章节列表。
+ */
+async function runImageViewportSettleSync(gen: number) {
+  if (gen !== imageVpWidthRestoreGen) return;
+  const anchor = imageVpWidthSettleAnchor;
+  imageVpWidthSettleAnchor = null;
+  if (!anchor || imageViewZoneIds.value.length === 0) return;
+  if (imageVpWidthDirty || imageVpWidthRestoring) return;
+  imageVpWidthSettling = true;
+  try {
+    await restoreViewportToRestoreAnchor(
+      anchor,
+      undefined,
+      () => gen !== imageVpWidthRestoreGen,
+    );
+    if (gen !== imageVpWidthRestoreGen) return;
+    // 进度探针 + 按锚点静默校正当前章；随后短时 hold 吃掉晚到重排
+    emitProbeLine(false);
+    emitChapterIndexFromImageAnchor(anchor);
+    beginImageViewportChapterHold();
+  } finally {
+    if (gen === imageVpWidthRestoreGen) imageVpWidthSettling = false;
+  }
+}
+
+/**
+ * 宽度恢复只关心 Monaco 展示行（插图已删行进 ViewZone，model 行即展示行）。
+ * 勿用源文件物理行：否则 restore 缺反向映射时会跳错行。
+ */
+function captureImageViewportDisplayAnchor(): ReaderViewportRestoreAnchor | null {
+  const e = editor.value;
+  const m = model.value;
+  if (!e || !m) return null;
+  return captureReaderViewportRestoreAnchor(
+    e,
+    m,
+    (displayLine) => displayLine,
+    READER_VIEWPORT_RESTORE_SLOT_FROM_TOP,
+    { skipLayout: true },
+  );
+}
+
+function noteStableImageViewportAnchor(opts?: { force?: boolean }) {
+  if (imageViewZoneIds.value.length === 0) return;
+  const e = editor.value;
+  if (!e) return;
+  if (!opts?.force) {
+    if (imageVpWidthRestoring || imageVpWidthDirty) return;
+    if (programmaticScrollDepth > 0) return;
+    const w = e.getLayoutInfo().contentWidth;
+    // 宽度已变但尚未标 dirty：layout 触发的 scroll 会采到已漂锚点，须拒绝并改走恢复
+    if (
+      imageVpWidthLastContentWidth >= 0 &&
+      w !== imageVpWidthLastContentWidth
+    ) {
+      scheduleImageViewportPreserveOnWidthChange();
+      return;
+    }
+  }
+  const anchor = captureImageViewportDisplayAnchor();
+  if (anchor) imageVpWidthStableAnchor = anchor;
+}
+
+function syncImageViewportWidthBaseline() {
+  const e = editor.value;
+  if (!e || imageViewZoneIds.value.length === 0) {
+    imageVpWidthLastContentWidth = -1;
+    return;
+  }
+  imageVpWidthLastContentWidth = e.getLayoutInfo().contentWidth;
+}
+
+async function restoreImageViewportAfterWidthChange(
+  anchor: ReaderViewportRestoreAnchor,
+  gen: number,
+) {
+  if (gen !== imageVpWidthRestoreGen) return;
+  if (imageViewZoneIds.value.length === 0) return;
+  imageVpWidthRestoring = true;
+  try {
+    // 展示行恒等映射（与 applyWrappingLayoutChange 相同）；过期 gen 在 rAF 内跳过 setScrollTop
+    await restoreViewportToRestoreAnchor(
+      anchor,
+      undefined,
+      () => gen !== imageVpWidthRestoreGen,
+    );
+    if (gen !== imageVpWidthRestoreGen) return;
+    const e = editor.value;
+    const wNow = e?.getLayoutInfo().contentWidth ?? imageVpWidthLastContentWidth;
+    // 恢复期间宽度又变了：保持同一冻结锚点，立刻再恢复（阅读区不防抖）
+    if (
+      e &&
+      imageVpWidthLastContentWidth >= 0 &&
+      wNow !== imageVpWidthLastContentWidth
+    ) {
+      imageVpWidthLastContentWidth = wNow;
+      imageVpWidthRestoreAnchor = anchor;
+      imageVpWidthDirty = true;
+      imageVpWidthRestoring = false;
+      const nextGen = ++imageVpWidthRestoreGen;
+      void restoreImageViewportAfterWidthChange(anchor, nextGen);
+      return;
+    }
+    syncImageViewportWidthBaseline();
+    // 插图宽度恢复不发 layoutViewportRestored（避免章节列表居中）；停稳后再补拉阅读锚点
+    scheduleImageViewportSettleSync(anchor, gen);
+  } finally {
+    if (gen === imageVpWidthRestoreGen) {
+      imageVpWidthRestoring = false;
+      imageVpWidthDirty = false;
+      imageVpWidthRestoreAnchor = null;
+      noteStableImageViewportAnchor({ force: true });
+    }
+  }
+}
+
+function scheduleImageViewportPreserveOnWidthChange() {
+  if (imageViewZoneIds.value.length === 0) return;
+  const e = editor.value;
+  if (!e) return;
+  const w = e.getLayoutInfo().contentWidth;
+  if (imageVpWidthLastContentWidth < 0) {
+    imageVpWidthLastContentWidth = w;
+    noteStableImageViewportAnchor({ force: true });
+    return;
+  }
+  if (w === imageVpWidthLastContentWidth) return;
+  if (!imageVpWidthDirty) {
+    // 优先用变宽前滚动态记下的锚点；勿在已变宽后现场采锚
+    imageVpWidthRestoreAnchor =
+      imageVpWidthStableAnchor ?? captureImageViewportDisplayAnchor();
+    imageVpWidthDirty = true;
+    // 最大化时 scroll 常早于 ResizeObserver：先按冻结锚点静默钉回当前章
+    if (imageVpWidthRestoreAnchor) {
+      emitChapterIndexFromImageAnchor(imageVpWidthRestoreAnchor);
+    }
+  }
+  imageVpWidthLastContentWidth = w;
+  const anchor = imageVpWidthRestoreAnchor;
+  if (!anchor) return;
+  clearImageViewportChapterHoldTimer();
+  const gen = ++imageVpWidthRestoreGen;
+  void restoreImageViewportAfterWidthChange(anchor, gen);
+}
+
+function teardownImageViewportWidthPreserve() {
+  imageVpWidthPreserveRo?.disconnect();
+  imageVpWidthPreserveRo = null;
+  clearImageViewportWidthPreserveState();
+}
+
+function setupImageViewportWidthPreserve() {
+  teardownImageViewportWidthPreserve();
+  const pane = contentRootEl.value;
+  const host = editorEl.value;
+  if (!pane && !host) return;
+  imageVpWidthPreserveRo = new ResizeObserver(() => {
+    scheduleImageViewportPreserveOnWidthChange();
+  });
+  if (pane) imageVpWidthPreserveRo.observe(pane);
+  if (host && host !== pane) imageVpWidthPreserveRo.observe(host);
+  syncImageViewportWidthBaseline();
+  noteStableImageViewportAnchor();
+}
+
 function disposeImageViewZones() {
   cancelImageViewZoneScrollRender();
   const e = editor.value;
@@ -2056,6 +2397,7 @@ function disposeImageViewZones() {
     removeViewZonesById(e, imageViewZoneIds.value);
   }
   imageViewZoneIds.value = [];
+  clearImageViewportWidthPreserveState();
 }
 
 function isMarkdownReaderPath(filePath: string): boolean {
@@ -2111,6 +2453,12 @@ async function applyEmbeddedImageAnchors(
     blockImages: isMd ? collectBlockMarkdownImageLines(raw, p) : [],
   });
   imageViewZoneIds.value = result.zoneIds;
+  if (result.zoneIds.length > 0) {
+    syncImageViewportWidthBaseline();
+    noteStableImageViewportAnchor();
+  } else {
+    clearImageViewportWidthPreserveState();
+  }
   return result;
 }
 
@@ -2123,6 +2471,7 @@ function clear(opts?: ReaderClearOptions) {
   imageLightboxSrc.value = "";
   streamCarriageReturnPending = false;
   lastChapterTitleDecorationsLineKey = "";
+  lastStickyOutlineKey = "";
   chaptersSnapshot = [];
 
   const e = editor.value;
@@ -2265,14 +2614,22 @@ function setChapters(chapters: ChapterStickyLine[]) {
   const lineKey = chapterLineNumbersKey(
     sortedChapters.map((c) => c.lineNumber),
   );
+  const outlineKey = chapterStickyOutlineKey(sortedChapters);
+  const outlineChanged = outlineKey !== lastStickyOutlineKey;
+  lastStickyOutlineKey = outlineKey;
+
   /** 编辑态不加章节标题行内样式（scale/着色），避免改标题前后正文时 Monaco 渲染异常 */
   if (props.readerEditMode) {
     collection.clear();
     lastChapterTitleDecorationsLineKey = "";
+    if (!outlineChanged) {
+      // 输入未改章节结构：勿关开 stickyScroll（会闪）
+      return;
+    }
     syncChapterMinimapSectionHeaderDecorations();
     notifyChapterStickyFoldingRanges?.();
     syncStickyScrollToStreamState();
-    scheduleStickyChapterScrollRefresh();
+    // 编辑态无标题行内装饰，大纲 onDidChange 即可更新粘性条，不必 remount
     return;
   }
   syncChapterMinimapSectionHeaderDecorations();
@@ -3524,6 +3881,10 @@ function onEditorEditContextMenuSelect(id: string) {
     selectCurrentChapter();
     return;
   }
+  if (id === "show-selection-toolbar") {
+    readerAnn.requestShowSelectionToolbar();
+    return;
+  }
   if (!props.readerEditMode) {
     if (id === "edit-selection") {
       tryOpenPartialEditFromSelection();
@@ -3917,8 +4278,16 @@ function endClickModePointerGesture(commitClick: boolean) {
   setClickModeDraggingClass(false);
   if (g) releaseClickModePointerCapture(g);
   if (g?.dragged) scheduleReadingRulerFollowViewport();
-  if (!g || !commitClick || g.dragged || g.suppressPageOnRelease) return;
+  if (!g || !commitClick || g.dragged) return;
   if (!readerClickTurnPageActive.value) return;
+  if (g.suppressPageOnRelease) {
+    // 关掉右键菜单等弹层的当次点击不翻页；若仍有选区则清掉，
+    // 与「点阅读区关选区工具条并取消选区」一致（避免再点一次才清选区）。
+    if (hasNonEmptyEditorSelection()) {
+      clearEditorSelectionKeepCursor();
+    }
+    return;
+  }
   runClickModePointerAction(g.button === 2 ? -1 : 1);
 }
 
@@ -4132,7 +4501,6 @@ function applyReaderClickModeMouseStyle() {
   editor.value?.updateOptions({
     mouseStyle: click ? "default" : "text",
   });
-  if (click) closeEditorEditContextMenu();
 }
 
 function eventOverHorizontalInsetGutter(ev: MouseEvent | WheelEvent): boolean {
@@ -4207,18 +4575,6 @@ function cancelPageTurnStickyAlign() {
   pageTurnStickyAlignRaf = null;
 }
 
-/** 完整可见 view line 转成的模型位置；软换行边界列会映射到下一视觉行，故退一列。 */
-function lastCompletelyVisibleModelPosition(
-  e: monaco.editor.ICodeEditor,
-): monaco.IPosition | null {
-  const last = e.getVisibleRanges().at(-1);
-  if (!last) return null;
-  return {
-    lineNumber: last.endLineNumber,
-    column: Math.max(1, last.endColumn - 1),
-  };
-}
-
 function visualLineHeightPx(
   e: monaco.editor.ICodeEditor,
   position: monaco.IPosition,
@@ -4228,8 +4584,87 @@ function visualLineHeightPx(
   return h && Number.isFinite(h) && h > 0 ? h : fallback;
 }
 
-/** 粘性条下方第一条未被挡住的完整视觉行 */
-function firstCompletelyVisibleModelPositionBelowSticky(
+function hitModelPositionAtClient(
+  e: monaco.editor.ICodeEditor,
+  clientX: number,
+  clientY: number,
+): monaco.IPosition | null {
+  const hit = e.getTargetAtClientPoint(clientX, clientY)?.position;
+  if (!hit) return null;
+  return { lineNumber: hit.lineNumber, column: hit.column };
+}
+
+function isVisualLineFullyInViewport(
+  e: monaco.editor.ICodeEditor,
+  position: monaco.IPosition,
+  stickyHeight: number,
+  viewportHeight: number,
+): boolean {
+  const vis = e.getScrolledVisiblePosition(position);
+  if (!vis || !(vis.height > 0)) return false;
+  return (
+    vis.top + 0.5 >= stickyHeight &&
+    vis.top + vis.height <= viewportHeight + 0.5
+  );
+}
+
+/**
+ * 下一屏锚点：底行半可见 → 该行顶对齐；底行已完整 → 下一视觉行顶对齐。
+ */
+function nextPageAnchorModelPosition(
+  e: monaco.editor.ICodeEditor,
+): monaco.IPosition | null {
+  const dom = e.getDomNode();
+  if (!dom) return null;
+  const layout = e.getLayoutInfo();
+  const rect = dom.getBoundingClientRect();
+  const x = rect.left + layout.contentLeft + 4;
+  const viewportHeight = Math.max(1, layout.height);
+  const stickyHeight = getStickyChapterScrollHeight(e);
+  const lineHeight = Math.max(
+    1,
+    e.getOption(monaco.editor.EditorOption.lineHeight),
+  );
+
+  let bottomPos = hitModelPositionAtClient(
+    e,
+    x,
+    rect.top + viewportHeight - 2,
+  );
+  if (!bottomPos) {
+    const last = e.getVisibleRanges().at(-1);
+    if (!last) return null;
+    bottomPos = {
+      lineNumber: last.endLineNumber,
+      column: Math.max(1, last.endColumn - 1),
+    };
+  }
+
+  if (
+    !isVisualLineFullyInViewport(e, bottomPos, stickyHeight, viewportHeight)
+  ) {
+    return bottomPos;
+  }
+
+  // 底行完整：取下一视觉行（软换行可能同模型行）
+  const vis = e.getScrolledVisiblePosition(bottomPos);
+  const nextY = rect.top + (vis?.top ?? 0) + (vis?.height ?? lineHeight) + 1;
+  const nextPos = hitModelPositionAtClient(e, x, nextY);
+  if (
+    nextPos &&
+    (nextPos.lineNumber !== bottomPos.lineNumber ||
+      nextPos.column !== bottomPos.column)
+  ) {
+    return nextPos;
+  }
+  // 文档末：仍用底行（无法再前进时由步进条件拦住）
+  return bottomPos;
+}
+
+/**
+ * 上一屏锚点：顶行半可见 → 该行底对齐；顶行已完整 → 上一视觉行底对齐。
+ */
+function prevPageAnchorModelPosition(
   e: monaco.editor.ICodeEditor,
 ): monaco.IPosition | null {
   const stickyHeight = getStickyChapterScrollHeight(e);
@@ -4243,29 +4678,48 @@ function firstCompletelyVisibleModelPositionBelowSticky(
     1,
     e.getOption(monaco.editor.EditorOption.lineHeight),
   );
+
   let y = rect.top + stickyHeight + 1;
   const yMax = rect.top + viewportHeight - 2;
+  let firstPos: monaco.IPosition | null = null;
   while (y < yMax) {
-    const hit = e.getTargetAtClientPoint(x, y)?.position;
+    const hit = hitModelPositionAtClient(e, x, y);
     if (!hit) {
       y += lineHeight;
       continue;
     }
-    const pos = { lineNumber: hit.lineNumber, column: hit.column };
-    const vis = e.getScrolledVisiblePosition(pos);
+    const vis = e.getScrolledVisiblePosition(hit);
     if (!vis) {
       y += lineHeight;
       continue;
     }
-    if (vis.top + 0.5 < stickyHeight) {
+    if (vis.top + vis.height <= stickyHeight + 0.5) {
       const nextY = rect.top + vis.top + vis.height + 1;
       y = nextY > y ? nextY : y + lineHeight;
       continue;
     }
-    if (vis.top + vis.height > viewportHeight + 0.5) return null;
-    return pos;
+    firstPos = hit;
+    break;
   }
-  return null;
+  if (!firstPos) return null;
+
+  if (
+    !isVisualLineFullyInViewport(e, firstPos, stickyHeight, viewportHeight)
+  ) {
+    return firstPos;
+  }
+
+  const vis = e.getScrolledVisiblePosition(firstPos);
+  const prevY = rect.top + (vis?.top ?? stickyHeight) - 1;
+  const prevPos = hitModelPositionAtClient(e, x, prevY);
+  if (
+    prevPos &&
+    (prevPos.lineNumber !== firstPos.lineNumber ||
+      prevPos.column !== firstPos.column)
+  ) {
+    return prevPos;
+  }
+  return firstPos;
 }
 
 function setScrollTopClamped(
@@ -4292,7 +4746,7 @@ function alignLineBelowSticky(
   setScrollTopClamped(e, lineTop - stickyHeight, wantSmooth);
 }
 
-/** 把该视觉行完整落在视口底部（向上翻页的重叠行） */
+/** 把该视觉行底边对齐视口底（向上翻页的衔接行） */
 function alignLineToViewportBottom(
   e: monaco.editor.ICodeEditor,
   position: monaco.IPosition,
@@ -4365,22 +4819,22 @@ function scrollByPageStep(direction: -1 | 1) {
   const viewportHeight = Math.max(1, e.getLayoutInfo().height);
 
   if (direction > 0) {
-    const lastPos = lastCompletelyVisibleModelPosition(e);
-    if (lastPos) {
-      const lineTop = e.getTopForPosition(lastPos.lineNumber, lastPos.column);
+    const anchor = nextPageAnchorModelPosition(e);
+    if (anchor) {
+      const lineTop = e.getTopForPosition(anchor.lineNumber, anchor.column);
       const stickyHeight = predictStickyChapterScrollHeight(
         e,
         chaptersSnapshot,
-        lastPos.lineNumber,
+        anchor.lineNumber,
       );
       if (
         Number.isFinite(lineTop) &&
-        lineTop - e.getScrollTop() - stickyHeight >= lineHeight
+        lineTop - e.getScrollTop() - stickyHeight >= lineHeight * 0.5
       ) {
-        alignLineBelowSticky(e, lastPos, stickyHeight, true);
+        alignLineBelowSticky(e, anchor, stickyHeight, true);
         scheduleAfterPageTurnScrollSettled(e, () => {
           const desired =
-            e.getTopForPosition(lastPos.lineNumber, lastPos.column) -
+            e.getTopForPosition(anchor.lineNumber, anchor.column) -
             getStickyChapterScrollHeight(e);
           if (!Number.isFinite(desired)) return;
           if (Math.abs(desired - e.getScrollTop()) < 1) return;
@@ -4390,17 +4844,20 @@ function scrollByPageStep(direction: -1 | 1) {
       }
     }
   } else {
-    const firstPos = firstCompletelyVisibleModelPositionBelowSticky(e);
-    if (firstPos) {
-      const lineTop = e.getTopForPosition(firstPos.lineNumber, firstPos.column);
-      const h = visualLineHeightPx(e, firstPos, lineHeight);
+    const anchor = prevPageAnchorModelPosition(e);
+    if (anchor) {
+      const lineTop = e.getTopForPosition(anchor.lineNumber, anchor.column);
+      const h = visualLineHeightPx(e, anchor, lineHeight);
       const nextTop = lineTop + h - viewportHeight;
-      if (Number.isFinite(lineTop) && e.getScrollTop() - nextTop >= lineHeight) {
-        alignLineToViewportBottom(e, firstPos, h, true);
+      if (
+        Number.isFinite(lineTop) &&
+        e.getScrollTop() - nextTop >= lineHeight * 0.5
+      ) {
+        alignLineToViewportBottom(e, anchor, h, true);
         scheduleAfterPageTurnScrollSettled(e, () => {
-          const nh = visualLineHeightPx(e, firstPos, h);
+          const nh = visualLineHeightPx(e, anchor, h);
           const desired =
-            e.getTopForPosition(firstPos.lineNumber, firstPos.column) +
+            e.getTopForPosition(anchor.lineNumber, anchor.column) +
             nh -
             Math.max(1, e.getLayoutInfo().height);
           if (!Number.isFinite(desired)) return;
@@ -4412,19 +4869,17 @@ function scrollByPageStep(direction: -1 | 1) {
     }
   }
 
-  const lastPos = lastCompletelyVisibleModelPosition(e);
+  const anchorForSticky = nextPageAnchorModelPosition(e);
   const reserveSticky =
     direction > 0
       ? predictStickyChapterScrollHeight(
           e,
           chaptersSnapshot,
-          lastPos?.lineNumber ?? 1,
+          anchorForSticky?.lineNumber ?? 1,
         )
       : getStickyChapterScrollHeight(e);
-  const step = Math.max(
-    lineHeight,
-    viewportHeight - reserveSticky - lineHeight,
-  );
+  // 回退：整视口步进（不再减一行，避免又叠一条完整行）
+  const step = Math.max(lineHeight, viewportHeight - reserveSticky);
   scrollByDeltaY(direction * step);
 }
 
@@ -4672,7 +5127,21 @@ function emitReaderEditCursorStatus(fromEditor?: monaco.editor.ICodeEditor) {
 function emitProbeLine(fromScroll = false) {
   const e = editor.value;
   if (!e) return;
-  const fromReadingScroll = fromScroll && programmaticScrollDepth === 0;
+  // scroll 可能早于 ResizeObserver：先根据宽度差拉起 dirty，再算 skip
+  if (fromScroll && imageViewZoneIds.value.length > 0) {
+    const w = e.getLayoutInfo().contentWidth;
+    if (
+      imageVpWidthLastContentWidth >= 0 &&
+      w !== imageVpWidthLastContentWidth
+    ) {
+      scheduleImageViewportPreserveOnWidthChange();
+    }
+  }
+  const skipChapterFollow = isImageViewportChapterFollowSuppressed();
+  // 插图宽度恢复中：Monaco 换行漂位勿当作用户阅读滚动
+  const fromReadingScroll =
+    fromScroll && programmaticScrollDepth === 0 && !skipChapterFollow;
+  if (fromReadingScroll) noteStableImageViewportAnchor();
   const probeLine = getProbeLine();
   const r = e.getVisibleRanges()[0];
   const startLine = r ? Math.max(1, r.startLineNumber) : 1;
@@ -4682,7 +5151,13 @@ function emitProbeLine(fromScroll = false) {
   const atBottom = maxTop <= 0 ? true : scrollTop >= maxTop - 1;
   const percent =
     maxTop <= 0 ? 100 : floorReadingPercentFromScrollRatio(scrollTop / maxTop);
-  emit("probeLineChange", probeLine, fromReadingScroll, fromScroll);
+  emit(
+    "probeLineChange",
+    probeLine,
+    fromReadingScroll,
+    fromScroll,
+    skipChapterFollow,
+  );
   emit("viewportTopLineChange", startLine);
   emit("viewportEndLineChange", endLine);
   emit("viewportVisualProgressChange", percent, atBottom);
@@ -4751,6 +5226,7 @@ defineExpose({
   getSelectionRange,
   applyEditLineRangePatch,
   tryOpenPartialEditFromSelection,
+  requestShowSelectionToolbar: () => readerAnn.requestShowSelectionToolbar(),
   getSmartFormatPostProcessContext: smartFormatPostProcessContext,
   getSmartFormatReviewModifiedText,
   focusSmartFormatAppliedRange,
@@ -4961,6 +5437,8 @@ onMounted(() => {
     const dLayout = e.onDidLayoutChange(() => {
       flushReaderBackgroundStickyAlign();
       refreshReadingRulerDecorations();
+      // ResizeObserver 覆盖侧栏/拖宽；layout 变化再兜一层（如 inset 改宽）
+      scheduleImageViewportPreserveOnWidthChange();
     });
     window.addEventListener("resize", flushReaderBackgroundStickyAlign);
     const d2 = e.onDidChangeCursorPosition(() => {
@@ -5052,6 +5530,25 @@ onMounted(() => {
           !isClickModeIgnoredTarget(ev.target, ev.clientX, ev.clientY)
         ) {
           beginClickModePointerGesture(ev);
+        }
+        return;
+      }
+      // 选区上中键唤出工具条（只读/编辑相同；拦住自动滚屏 / Linux 中键粘贴）
+      if (ev.button === 1) {
+        const inFind =
+          ev.target instanceof Element &&
+          Boolean(ev.target.closest(".find-widget"));
+        if (!inFind) {
+          const shown = readerAnn.requestShowSelectionToolbar({
+            requirePointInSelection: {
+              clientX: ev.clientX,
+              clientY: ev.clientY,
+            },
+          });
+          if (shown) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+          }
         }
         return;
       }
@@ -5223,12 +5720,14 @@ onMounted(() => {
     syncMinimapCursorLineDecoration();
     syncChapterMinimapSectionHeaderDecorations();
     setupHorizontalInsetLayout();
+    setupImageViewportWidthPreserve();
   }
 });
 
 onBeforeUnmount(() => {
   endClickModePointerGesture(false);
   teardownHorizontalInsetLayout();
+  teardownImageViewportWidthPreserve();
   if (stickyChapterScrollRefreshRaf != null) {
     cancelAnimationFrame(stickyChapterScrollRefreshRaf);
     stickyChapterScrollRefreshRaf = null;
@@ -5497,7 +5996,7 @@ watch(smartFormatReviewActive, (active) => {
           @delete-note="onNotePanelDelete"
         />
       </div>
-      <div ref="dictionaryPopupRootRef">
+      <div :ref="bindDictionaryPopupRootRef">
         <ReaderDictionaryPopup
           :open="dictionaryPopupOpen"
           :word="dictionaryPopupWord"
@@ -5510,7 +6009,7 @@ watch(smartFormatReviewActive, (active) => {
           @open-dictionary-manage="emit('openDictionaryManage')"
         />
       </div>
-      <div ref="translatePopupRootRef">
+      <div :ref="bindTranslatePopupRootRef">
         <ReaderTranslatePopup
           :open="translatePopupOpen"
           :text="translatePopupText"
@@ -5540,7 +6039,7 @@ watch(smartFormatReviewActive, (active) => {
     </div>
     <div
       v-if="toolbarVisible || colorPickerMode"
-      ref="floatRootRef"
+      :ref="bindFloatRootRef"
       class="hlFloatRoot"
       :style="{ zIndex: HL_FLOAT_Z_INDEX }"
       aria-live="polite"
@@ -5576,7 +6075,7 @@ watch(smartFormatReviewActive, (active) => {
       :x="editorEditContextMenuX"
       :y="editorEditContextMenuY"
       :items="editorEditContextMenuItems"
-      :min-width="readerEditMode ? 200 : 168"
+      :min-width="readerEditMode ? 220 : 200"
       @close="closeEditorEditContextMenu"
       @select="onEditorEditContextMenuSelect"
     />
