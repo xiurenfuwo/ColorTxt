@@ -54,6 +54,7 @@ const RE_ATX_PREFIX = /^\s{0,3}#{1,6}\s+/;
 type ActiveRubyZone = {
   zone: monaco.editor.IViewZone;
   frame: HTMLElement;
+  small: boolean;
 };
 const activeRubyZones = new Map<string, ActiveRubyZone>();
 
@@ -235,6 +236,8 @@ function measureRubyFrameHeight(
   probe.style.visibility = "hidden";
   probe.style.left = "-99999px";
   probe.style.top = "0";
+  // 旧布局的高度上限不能参与新布局测量，否则变窄后永远测不到新增的行。
+  probe.style.maxHeight = "none";
   syncRubyViewZoneBox(editor, probe);
   document.body.appendChild(probe);
   const h = Math.max(1, Math.ceil(probe.getBoundingClientRect().height));
@@ -420,7 +423,7 @@ export function replaceRubyMarkLinesWithViewZones(
         },
       };
       const id = accessor.addZone(zone);
-      activeRubyZones.set(id, { zone, frame });
+      activeRubyZones.set(id, { zone, frame, small: Boolean(spec.parts.style.small) });
       zoneIds.push(id);
     }
   });
@@ -451,7 +454,12 @@ export function syncRubyViewZonesLayout(
       const rec = activeRubyZones.get(id);
       if (!rec?.zone.domNode) continue;
       const dom = rec.zone.domNode;
-      applyEditorFontStyles(monacoApi, editor, dom);
+      syncRubyViewZoneBox(editor, dom);
+      applyEditorFontStyles(monacoApi, editor, rec.frame);
+      if (rec.small) {
+        const fi = editor.getOption(monacoApi.editor.EditorOption.fontInfo);
+        rec.frame.style.fontSize = `${Math.max(9, Math.round(fi.fontSize * 0.85))}px`;
+      }
       const contentHeightPx = measureRubyFrameHeight(editor, rec.frame);
       const total = contentHeightPx + gapPx;
       dom.style.height = `${total}px`;

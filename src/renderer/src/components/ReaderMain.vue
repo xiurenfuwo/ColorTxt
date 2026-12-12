@@ -5434,7 +5434,23 @@ onMounted(() => {
       flushReaderBackgroundStickyAlign();
       scheduleReadingRulerFollowViewport();
     });
+    // 合并侧栏拖动、字号与字体配置产生的连续事件，等布局落定后重测。
+    let rubyLayoutFrame: number | null = null;
+    const scheduleRubyLayout = () => {
+      if (rubyLayoutFrame !== null || rubyZoneIds.value.length === 0) return;
+      rubyLayoutFrame = requestAnimationFrame(() => {
+        rubyLayoutFrame = null;
+        syncRubyViewZonesLayout(monaco, e, rubyZoneIds.value);
+      });
+    };
+    const dRubyConfiguration = e.onDidChangeConfiguration((event) => {
+      if (event.hasChanged(monaco.editor.EditorOption.fontInfo)) {
+        scheduleRubyLayout();
+      }
+    });
+    document.fonts?.addEventListener("loadingdone", scheduleRubyLayout);
     const dLayout = e.onDidLayoutChange(() => {
+      scheduleRubyLayout();
       flushReaderBackgroundStickyAlign();
       refreshReadingRulerDecorations();
       // ResizeObserver 覆盖侧栏/拖宽；layout 变化再兜一层（如 inset 改宽）
@@ -5683,6 +5699,9 @@ onMounted(() => {
       disposeScrollbarTrackJumpGuard();
       d1.dispose();
       dLayout.dispose();
+      dRubyConfiguration.dispose();
+      document.fonts?.removeEventListener("loadingdone", scheduleRubyLayout);
+      if (rubyLayoutFrame !== null) cancelAnimationFrame(rubyLayoutFrame);
       window.removeEventListener("resize", flushReaderBackgroundStickyAlign);
       d2.dispose();
       dSel.dispose();
