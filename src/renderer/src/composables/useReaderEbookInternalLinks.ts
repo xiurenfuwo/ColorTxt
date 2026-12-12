@@ -315,6 +315,9 @@ export function useReaderEbookInternalLinks(deps: {
       if (!hits?.length) continue;
       for (const h of hits) {
         let inlineClassName: string;
+        const footnoteRefClass = isFootnoteBodyTargetHit(h.targetId, h)
+          ? " readerEbookFootnoteRef"
+          : "";
         if (h.inlineImage) {
           const iconRel = h.iconRel?.trim();
           const iconHash =
@@ -322,10 +325,9 @@ export function useReaderEbookInternalLinks(deps: {
               ? relToClass.get(iconRel)
               : undefined;
           if (!iconRel || !iconHash) continue;
-          inlineClassName = `readerEbookLinkIcon readerEbookInlineImage readerEbookLinkIcon--${iconHash}`;
+          inlineClassName = `readerEbookLinkIcon readerEbookInlineImage readerEbookLinkIcon--${iconHash}${footnoteRefClass}`;
         } else if (h.builtinLinkIcon) {
-          inlineClassName =
-            "readerEbookLinkIcon readerEbookLinkIcon--builtin-link";
+          inlineClassName = `readerEbookLinkIcon readerEbookLinkIcon--builtin-link${footnoteRefClass}`;
         } else {
           const iconRel = h.iconRel?.trim();
           const iconHash =
@@ -333,19 +335,23 @@ export function useReaderEbookInternalLinks(deps: {
               ? relToClass.get(iconRel)
               : undefined;
           if (iconRel && iconHash) {
-            inlineClassName = `readerEbookLinkIcon readerEbookLinkIcon--${iconHash}`;
+            inlineClassName = `readerEbookLinkIcon readerEbookLinkIcon--${iconHash}${footnoteRefClass}`;
           } else if (iconRel) {
-            inlineClassName =
-              "readerEbookLinkIcon readerEbookLinkIcon--builtin-link";
+            inlineClassName = `readerEbookLinkIcon readerEbookLinkIcon--builtin-link${footnoteRefClass}`;
           } else if (h.externalUrl?.trim()) {
-            inlineClassName = "readerEbookExternalLink";
+            inlineClassName = `readerEbookExternalLink${footnoteRefClass}`;
           } else {
-            inlineClassName = "readerEbookInternalLink";
+            inlineClassName = `readerEbookInternalLink${footnoteRefClass}`;
           }
         }
-        const hover = mdLinkDecorationHoverMessage(h, {
-          resolveFootnoteLineText: resolveFootnoteLineTextForEbookHover,
-        });
+        // 注释引用统一走点击弹注释卡片；悬停气泡只保留给外链 / 普通内链。
+        // 判定与点击弹窗同源（isFootnoteBodyTargetHit）：含图标链、图标风格短标签（note1 等）
+        const footnoteTarget = isFootnoteBodyTargetHit(h.targetId, h);
+        const hover = footnoteTarget
+          ? ""
+          : mdLinkDecorationHoverMessage(h, {
+              resolveFootnoteLineText: resolveFootnoteLineTextForEbookHover,
+            });
         decs.push({
           range: new monaco.Range(
             line,

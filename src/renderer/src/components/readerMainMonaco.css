@@ -107,6 +107,11 @@
   color: var(--reader-ebook-link-color);
 }
 
+/* 注释引用不走悬停下划线（与点击弹注释卡片统一，悬停无任何视觉反馈） */
+.monaco-editor .readerEbookFootnoteRef {
+  text-decoration: none !important;
+}
+
 .monaco-editor .readerEbookInternalLink:hover {
   text-decoration: underline;
 }
